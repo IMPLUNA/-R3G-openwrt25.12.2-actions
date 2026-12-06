@@ -8,6 +8,11 @@ on:
         required: false
         type: boolean
         default: false
+      enable_easytier:
+        description: '编译 EasyTier 核心 + 中文 LuCI Web 管理界面（免手动上传核心）'
+        required: false
+        type: boolean
+        default: false
       enable_qmodem:
         description: '编译 QModem 新版核心 + luci-app-qmodem-next'
         required: false
@@ -132,13 +137,54 @@ jobs:
         if: ${{ inputs.enable_openappfilter }}
         run: |
           cd openwrt
-          # v6.1.8 release was built against OpenWrt 25.12.2/25.12.4.
-          # Building from source here creates a module for this exact kernel.
-          git clone --depth 1 --single-branch --branch oaf-v6.1.8 \
+          # Upstream release name: oaf-v7.0.2; the actual Git tag is v7.0.2.
+          # Upstream prebuilt assets target OpenWrt 25.12.6, so do NOT reuse
+          # those kernel packages. Build all OAF components against this
+          # ImmortalWrt 25.12.2 source tree and its exact kernel headers.
+          git clone --depth 1 --single-branch --branch v7.0.2 \
             https://github.com/destan19/OpenAppFilter.git \
             package/OpenAppFilter
-          grep -Rqs 'luci-app-oaf' package/OpenAppFilter
+          test -f package/OpenAppFilter/luci-app-oaf/Makefile
+          test -f package/OpenAppFilter/open-app-filter/Makefile
+          test -f package/OpenAppFilter/oaf/Makefile
+          grep -q 'PKG_VERSION:=7.0.2' package/OpenAppFilter/open-app-filter/Makefile
+          echo "OpenAppFilter release: oaf-v7.0.2"
           echo "OpenAppFilter commit: $(git -C package/OpenAppFilter rev-parse HEAD)"
+
+      - name: Add optional EasyTier packages
+        if: ${{ inputs.enable_easytier }}
+        run: |
+          cd openwrt
+
+          # Pin the matching stable EasyTier OpenWrt package set. The source
+          # repository contains three separate OpenWrt packages; copy them
+          # into top-level package directories so Buildroot discovers them.
+          git clone --depth 1 --single-branch --branch v2.6.4 \
+            https://github.com/EasyTier/luci-app-easytier.git \
+            "${RUNNER_TEMP}/luci-app-easytier-src"
+
+          rm -rf package/easytier-noweb package/luci-app-easytier
+          test ! -e package/version.mk
+          cp -a "${RUNNER_TEMP}/luci-app-easytier-src/easytier-noweb" \
+            package/easytier-noweb
+          cp -a "${RUNNER_TEMP}/luci-app-easytier-src/luci-app-easytier" \
+            package/luci-app-easytier
+          cp "${RUNNER_TEMP}/luci-app-easytier-src/version.mk" package/version.mk
+
+          # MT7621 is little-endian MIPS. The EasyTier core package downloads
+          # the matching prebuilt mipsel core/CLI during package preparation;
+          # LuCI provides the actual browser-based configuration interface.
+          # The separate embedded EasyTier web-console binary is not built
+          # for MIPS/MIPSel by upstream, so do not select that unsupported part.
+          test -f package/easytier-noweb/Makefile
+          test -f package/luci-app-easytier/Makefile
+          grep -q 'PKG_NAME:=easytier-noweb' package/easytier-noweb/Makefile
+          grep -q 'PKG_NAME:=luci-app-easytier' package/luci-app-easytier/Makefile
+          grep -Fq 'APP_ARCH:=mipsel' package/easytier-noweb/Makefile
+          grep -q '^EASYTIER_VERSION=2.6.4$' package/version.mk
+
+          echo "EasyTier source commit: $(git -C "${RUNNER_TEMP}/luci-app-easytier-src" rev-parse HEAD)"
+          echo "EasyTier core version: $(awk -F= '/^EASYTIER_VERSION=/{print $2}' package/version.mk)"
 
       - name: Add optional QModem feed
         if: ${{ inputs.enable_qmodem || inputs.enable_qmodem_ttl_fw4 }}
@@ -186,6 +232,7 @@ jobs:
       - name: Configure R3G firmware
         env:
           ENABLE_OPENAPPFILTER: ${{ inputs.enable_openappfilter || false }}
+          ENABLE_EASYTIER: ${{ inputs.enable_easytier || false }}
           ENABLE_QMODEM: ${{ inputs.enable_qmodem || false }}
           ENABLE_QMODEM_TTL_FW4: ${{ inputs.enable_qmodem_ttl_fw4 || false }}
         run: |
@@ -236,6 +283,13 @@ jobs:
           CONFIG_PACKAGE_mwan3=y
           CONFIG_PACKAGE_luci-app-mwan3=y
           CONFIG_PACKAGE_luci-i18n-mwan3-zh-cn=y
+
+          # WireGuard is included by default (IPv4/IPv6 capable).
+          # This installs support only; no peer keys, interface or firewall
+          # ports are created automatically.
+          CONFIG_PACKAGE_kmod-wireguard=y
+          CONFIG_PACKAGE_wireguard-tools=y
+          CONFIG_PACKAGE_luci-proto-wireguard=y
 
           # DNS: w9315273 AdGuardHome panel + SmartDNS
           CONFIG_PACKAGE_luci-app-adguardhome-tk=y
@@ -305,6 +359,18 @@ jobs:
             echo 'CONFIG_PACKAGE_luci-app-oaf=y' >> .config
           fi
 
+          # EasyTier is optional. The core and CLI are preinstalled in the
+          # firmware, while luci-app-easytier provides browser-based control.
+          # No manual binary upload is needed after flashing.
+          if [ "${ENABLE_EASYTIER:-false}" = "true" ]; then
+            cat >> .config <<'EASYTIER_EOF'
+          CONFIG_PACKAGE_kmod-tun=y
+          CONFIG_PACKAGE_easytier-noweb=y
+          CONFIG_PACKAGE_luci-app-easytier=y
+          CONFIG_PACKAGE_luci-i18n-easytier-zh-cn=y
+          EASYTIER_EOF
+          fi
+
           # TTL FW4 requires QModem; enabling TTL automatically enables the
           # QModem daemon and the Next LuCI interface as well.
           if [ "${ENABLE_QMODEM:-false}" = "true" ] || \
@@ -349,6 +415,9 @@ jobs:
             CONFIG_PACKAGE_kmod-usb-net-rndis
             CONFIG_PACKAGE_mwan3
             CONFIG_PACKAGE_luci-app-mwan3
+            CONFIG_PACKAGE_kmod-wireguard
+            CONFIG_PACKAGE_wireguard-tools
+            CONFIG_PACKAGE_luci-proto-wireguard
             CONFIG_PACKAGE_luci-app-adguardhome-tk
             CONFIG_PACKAGE_smartdns
             CONFIG_PACKAGE_luci-app-smartdns
@@ -367,10 +436,29 @@ jobs:
             fi
           done
 
-          if [ "${ENABLE_OPENAPPFILTER:-false}" = "true" ] && \
-             ! grep -qx 'CONFIG_PACKAGE_luci-app-oaf=y' .config; then
-            echo 'ERROR: OpenAppFilter was selected but luci-app-oaf did not survive make defconfig.'
-            exit 1
+          if [ "${ENABLE_OPENAPPFILTER:-false}" = "true" ]; then
+            for symbol in \
+              CONFIG_PACKAGE_luci-app-oaf \
+              CONFIG_PACKAGE_appfilter \
+              CONFIG_PACKAGE_kmod-oaf; do
+              if ! grep -qx "${symbol}=y" .config; then
+                echo "ERROR: ${symbol} was selected through OpenAppFilter but did not survive make defconfig."
+                exit 1
+              fi
+            done
+          fi
+
+          if [ "${ENABLE_EASYTIER:-false}" = "true" ]; then
+            for symbol in \
+              CONFIG_PACKAGE_kmod-tun \
+              CONFIG_PACKAGE_easytier-noweb \
+              CONFIG_PACKAGE_luci-app-easytier \
+              CONFIG_PACKAGE_luci-i18n-easytier-zh-cn; do
+              if ! grep -qx "${symbol}=y" .config; then
+                echo "ERROR: ${symbol} was selected but did not survive make defconfig."
+                exit 1
+              fi
+            done
           fi
 
           if [ "${ENABLE_QMODEM:-false}" = "true" ] || \
@@ -397,7 +485,9 @@ jobs:
 
           {
             echo '### R3G optional build features'
-            echo "- OpenAppFilter: ${ENABLE_OPENAPPFILTER:-false}"
+            echo "- OpenAppFilter oaf-v7.0.2: ${ENABLE_OPENAPPFILTER:-false}"
+            echo "- EasyTier (core + LuCI Web manager): ${ENABLE_EASYTIER:-false}"
+            echo '- WireGuard: enabled (kmod + tools + LuCI protocol)'
             echo "- QModem Next: $([ "${ENABLE_QMODEM:-false}" = true ] || [ "${ENABLE_QMODEM_TTL_FW4:-false}" = true ] && echo true || echo false)"
             echo "- QModem TTL FW4: ${ENABLE_QMODEM_TTL_FW4:-false}"
             echo '- Netdata: enabled'
