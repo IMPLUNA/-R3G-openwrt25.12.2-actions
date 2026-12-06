@@ -1,0 +1,697 @@
+name: Build ImmortalWrt R3G Ultimate v25.12.2
+
+on:
+  workflow_dispatch:
+    inputs:
+      enable_openappfilter:
+        description: '编译 OpenAppFilter（应用识别/过滤；实验性选项）'
+        required: false
+        type: boolean
+        default: false
+      enable_easytier:
+        description: '编译 EasyTier 核心 + 中文 LuCI Web 管理界面（免手动上传核心）'
+        required: false
+        type: boolean
+        default: false
+      enable_qmodem:
+        description: '编译 QModem 新版核心 + luci-app-qmodem-next'
+        required: false
+        type: boolean
+        default: false
+      enable_qmodem_ttl_fw4:
+        description: '编译 QModem TTL FW4 管理（自动同时启用 QModem 核心和 Next 页面）'
+        required: false
+        type: boolean
+        default: false
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+env:
+  IMMORTALWRT_REPO: https://github.com/immortalwrt/immortalwrt.git
+  IMMORTALWRT_TAG: v25.12.2
+  R3G_PROFILE: xiaomi_mi-router-3g
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 360
+    env:
+      # Keep compiler cache outside the OpenWrt source tree so it survives
+      # cleanups and can be restored independently of package selections.
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+
+    steps:
+      - name: Checkout workflow repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang flex bison g++ gawk ccache \
+            gcc-multilib g++-multilib gettext git \
+            libncurses-dev libssl-dev libelf-dev zlib1g-dev \
+            python3 python3-dev python3-pip python3-setuptools \
+            python3-pyelftools python3-yaml rsync unzip file \
+            wget curl ca-certificates swig time xsltproc \
+            libxml-parser-perl qemu-utils
+          ccache -M 2G
+
+      - name: Clone ImmortalWrt v25.12.2
+        run: |
+          git clone --depth 1 --single-branch --branch "${IMMORTALWRT_TAG}" \
+            "${IMMORTALWRT_REPO}" openwrt
+          cd openwrt
+          echo "ImmortalWrt tag: $(git describe --tags --exact-match)"
+          echo "ImmortalWrt commit: $(git rev-parse HEAD)"
+
+      - name: Update official feeds
+        run: |
+          cd openwrt
+          ./scripts/feeds update -a
+
+      - name: Add SmartDNS and nftables-native Multi-WAN packages
+        run: |
+          cd openwrt
+
+          # SmartDNS core and matching LuCI app.
+          mkdir -p feeds/packages/net feeds/luci/applications
+          rm -rf feeds/packages/net/smartdns
+          rm -rf feeds/luci/applications/luci-app-smartdns
+          git clone --depth 1 --single-branch \
+            https://github.com/pymumu/openwrt-smartdns.git \
+            feeds/packages/net/smartdns
+          git clone --depth 1 --single-branch \
+            https://github.com/pymumu/luci-app-smartdns.git \
+            feeds/luci/applications/luci-app-smartdns
+
+          # Replace the older iptables-era mwan3 package with the 25.12
+          # nftables-native branch and its matching LuCI application.
+          rm -rf feeds/packages/net/mwan3
+          rm -rf feeds/luci/applications/luci-app-mwan3
+          git clone --depth 1 --single-branch --branch openwrt-25.12 \
+            https://github.com/dl12345/mwan3.git \
+            feeds/packages/net/mwan3
+          git clone --depth 1 --single-branch --branch openwrt-25.12 \
+            https://github.com/dl12345/luci-app-mwan3.git \
+            feeds/luci/applications/luci-app-mwan3
+
+          # The upstream 25.12 fork uses an underscore in the build dependency,
+          # while the actual package name in the pinned packages feed uses hyphens.
+          # Patch only PKG_BUILD_DEPENDS; do not touch the C linker flag.
+          python3 - <<'PY_MWAN'
+          from pathlib import Path
+          p = Path("feeds/packages/net/mwan3/Makefile")
+          text = p.read_text()
+          old = "PKG_BUILD_DEPENDS:=libnetfilter_conntrack libmnl"
+          new = "PKG_BUILD_DEPENDS:=libnetfilter-conntrack libmnl"
+          if text.count(old) != 1:
+              raise SystemExit("Unexpected mwan3 PKG_BUILD_DEPENDS; refusing an unsafe patch")
+          p.write_text(text.replace(old, new, 1))
+          PY_MWAN
+          grep -q '^PKG_BUILD_DEPENDS:=libnetfilter-conntrack libmnl$' \
+            feeds/packages/net/mwan3/Makefile
+
+          echo "SmartDNS core: $(git -C feeds/packages/net/smartdns rev-parse HEAD)"
+          echo "SmartDNS LuCI: $(git -C feeds/luci/applications/luci-app-smartdns rev-parse HEAD)"
+          echo "mwan3 nftables: $(git -C feeds/packages/net/mwan3 rev-parse HEAD)"
+          echo "mwan3 LuCI: $(git -C feeds/luci/applications/luci-app-mwan3 rev-parse HEAD)"
+
+      - name: Add Argon, AdGuardHome panel and Netdata LuCI page
+        run: |
+          cd openwrt
+          mkdir -p package
+
+          # Argon 3.x contains the theme configuration page and provides
+          # the luci-i18n-argon-config translation package itself.
+          git clone --depth 1 --single-branch \
+            https://github.com/jerrykuku/luci-theme-argon.git \
+            package/luci-theme-argon
+
+          # w9315273 AdGuardHome manager only; core binary is installed
+          # separately by its own LuCI page after firmware installation.
+          git clone --depth 1 --single-branch \
+            https://github.com/w9315273/luci-app-adguardhome.git \
+            package/luci-app-adguardhome-tk
+          # Pin to the exact TK source revision that produced the failing log,
+          # so a moving main branch cannot silently change package metadata.
+          git -C package/luci-app-adguardhome-tk fetch --depth=1 origin \
+            41a19fecf3493a761479188985616467a742f9cf
+          git -C package/luci-app-adguardhome-tk checkout --detach FETCH_HEAD
+
+          # ImmortalWrt's LuCI feed also contains a generic AdGuardHome panel.
+          # This firmware intentionally uses the TK implementation only, so
+          # remove its generic PROVIDES/CONFLICTS aliases (including translation)
+          # to prevent the two panels from fighting over the same package names.
+          sed -i \
+            -e '/^[[:space:]]*PROVIDES:=luci-app-adguardhome$/d' \
+            -e '/^[[:space:]]*CONFLICTS:=luci-app-adguardhome$/d' \
+            -e '/^[[:space:]]*PROVIDES:=luci-i18n-adguardhome-zh-cn$/d' \
+            -e '/^[[:space:]]*CONFLICTS:=luci-i18n-adguardhome-zh-cn$/d' \
+            package/luci-app-adguardhome-tk/Makefile
+          grep -q '^PKG_NAME:=luci-app-adguardhome-tk$' \
+            package/luci-app-adguardhome-tk/Makefile
+          grep -q '^PKG_VERSION:=2.8.0$' \
+            package/luci-app-adguardhome-tk/Makefile
+          if grep -Eq '^[[:space:]]*(PROVIDES|CONFLICTS):=(luci-app-adguardhome|luci-i18n-adguardhome-zh-cn)$' \
+              package/luci-app-adguardhome-tk/Makefile; then
+            echo 'ERROR: TK AdGuardHome package aliases were not removed.'
+            exit 1
+          fi
+
+          # Netdata core comes from the official packages feed. Use the
+          # sirpdboy JavaScript LuCI controller (supports OpenWrt 24.10+ and
+          # the regular netdata package) rather than the archived old adapter.
+          git clone --depth 1 --single-branch \
+            https://github.com/sirpdboy/luci-app-netdata.git \
+            package/luci-app-netdata
+          test -f package/luci-app-netdata/luci-app-netdata/Makefile
+          grep -q 'LUCI_DEPENDS:=+netdata' \
+            package/luci-app-netdata/luci-app-netdata/Makefile
+
+          echo "Argon commit: $(git -C package/luci-theme-argon rev-parse HEAD)"
+          echo "AdGuardHome LuCI commit: $(git -C package/luci-app-adguardhome-tk rev-parse HEAD)"
+          echo "Netdata LuCI commit: $(git -C package/luci-app-netdata rev-parse HEAD)"
+
+      - name: Add optional OpenAppFilter source
+        if: ${{ inputs.enable_openappfilter }}
+        run: |
+          cd openwrt
+          # Upstream release name: oaf-v7.0.2; the actual Git tag is v7.0.2.
+          # Upstream prebuilt assets target OpenWrt 25.12.6, so do NOT reuse
+          # those kernel packages. Build all OAF components against this
+          # ImmortalWrt 25.12.2 source tree and its exact kernel headers.
+          git clone --depth 1 --single-branch --branch v7.0.2 \
+            https://github.com/destan19/OpenAppFilter.git \
+            package/OpenAppFilter
+          test -f package/OpenAppFilter/luci-app-oaf/Makefile
+          test -f package/OpenAppFilter/open-app-filter/Makefile
+          test -f package/OpenAppFilter/oaf/Makefile
+          grep -q 'PKG_VERSION:=7.0.2' package/OpenAppFilter/open-app-filter/Makefile
+          echo "OpenAppFilter release: oaf-v7.0.2"
+          echo "OpenAppFilter commit: $(git -C package/OpenAppFilter rev-parse HEAD)"
+
+      - name: Add optional EasyTier packages
+        if: ${{ inputs.enable_easytier }}
+        run: |
+          cd openwrt
+
+          # Pin the matching stable EasyTier OpenWrt package set. The source
+          # repository contains three separate OpenWrt packages; copy them
+          # into top-level package directories so Buildroot discovers them.
+          git clone --depth 1 --single-branch --branch v2.6.4 \
+            https://github.com/EasyTier/luci-app-easytier.git \
+            "${RUNNER_TEMP}/luci-app-easytier-src"
+
+          rm -rf package/easytier-noweb package/luci-app-easytier
+          test ! -e package/version.mk
+          cp -a "${RUNNER_TEMP}/luci-app-easytier-src/easytier-noweb" \
+            package/easytier-noweb
+          cp -a "${RUNNER_TEMP}/luci-app-easytier-src/luci-app-easytier" \
+            package/luci-app-easytier
+          cp "${RUNNER_TEMP}/luci-app-easytier-src/version.mk" package/version.mk
+
+          # OpenWrt reports this target as ARCH=mipsel_24kc, while the upstream
+          # package only matches the shorter mipsel spelling. The downloadable
+          # release asset is still the mipsel binary, so accept both ARCH values.
+          python3 - <<'PY_EASYTIER'
+          from pathlib import Path
+          p = Path("package/easytier-noweb/Makefile")
+          text = p.read_text()
+          old = "ifeq ($(ARCH),mipsel)\n\tAPP_ARCH:=mipsel\nendif"
+          new = "ifneq ($(filter mipsel mipsel_24kc,$(ARCH)),)\n\tAPP_ARCH:=mipsel\nendif"
+          if text.count(old) != 1:
+              raise SystemExit("Unexpected EasyTier ARCH block; refusing an unsafe patch")
+          p.write_text(text.replace(old, new, 1))
+          PY_EASYTIER
+
+          # MT7621 is little-endian MIPS. The EasyTier core package downloads
+          # the matching prebuilt mipsel core/CLI during package preparation;
+          # LuCI provides the actual browser-based configuration interface.
+          # The separate embedded EasyTier web-console binary is not built
+          # for MIPS/MIPSel by upstream, so do not select that unsupported part.
+          test -f package/easytier-noweb/Makefile
+          test -f package/luci-app-easytier/Makefile
+          grep -q 'PKG_NAME:=easytier-noweb' package/easytier-noweb/Makefile
+          grep -q 'PKG_NAME:=luci-app-easytier' package/luci-app-easytier/Makefile
+          grep -Fq 'filter mipsel mipsel_24kc,$(ARCH)' package/easytier-noweb/Makefile
+          grep -Fq 'APP_ARCH:=mipsel' package/easytier-noweb/Makefile
+          grep -q '^EASYTIER_VERSION=2.6.4$' package/version.mk
+
+          echo "EasyTier source commit: $(git -C "${RUNNER_TEMP}/luci-app-easytier-src" rev-parse HEAD)"
+          echo "EasyTier core version: $(awk -F= '/^EASYTIER_VERSION=/{print $2}' package/version.mk)"
+
+      - name: Add optional QModem feed
+        if: ${{ inputs.enable_qmodem || inputs.enable_qmodem_ttl_fw4 }}
+        run: |
+          cd openwrt
+          echo 'src-git qmodem https://github.com/FUjr/QModem.git;main' >> feeds.conf.default
+          ./scripts/feeds update qmodem
+
+          # `feeds list` supports -r <feed>, not -a. Avoid installing every
+          # QModem variant: NSS/MHI packages target Qualcomm hardware and are
+          # irrelevant to the MT7621 R3G. Install only core + Next + requested TTL.
+          qmodem_packages="$(./scripts/feeds list -r qmodem | awk '{print $1}')"
+          qmodem_required=(qmodem luci-app-qmodem-next)
+          if [ "${{ inputs.enable_qmodem_ttl_fw4 }}" = "true" ]; then
+            qmodem_required+=(luci-app-qmodem-ttlfw4)
+          fi
+          for package in "${qmodem_required[@]}"; do
+            if ! printf '%s\n' "$qmodem_packages" | grep -Fxq "$package"; then
+              echo "ERROR: QModem feed does not provide required package: $package"
+              echo "Available QModem packages:"
+              printf '%s\n' "$qmodem_packages" | grep -E '^(qmodem|luci-app-qmodem)' || true
+              exit 1
+            fi
+          done
+          ./scripts/feeds install -p qmodem "${qmodem_required[@]}"
+
+          echo "QModem feed commit: $(git -C feeds/qmodem rev-parse HEAD)"
+
+      - name: Install feeds and integrate TurboACC
+        run: |
+          cd openwrt
+
+          # Rebuild local feed indexes after replacing SmartDNS/mwan3 and adding
+          # optional local feeds; this is index-only and does not move revisions.
+          ./scripts/feeds update -i
+
+          # Install all packages from the five feeds pinned by v25.12.2.
+          # QModem was installed selectively in its own step above.
+          for feed in packages luci routing telephony video; do
+            echo "Installing official feed: ${feed}"
+            ./scripts/feeds install -a -p "${feed}"
+          done
+
+          # Remove the stock AdGuardHome LuCI application link. The firmware
+          # intentionally ships only w9315273's TK panel and TK translation.
+          rm -f package/feeds/luci/luci-app-adguardhome
+          test ! -e package/feeds/luci/luci-app-adguardhome
+          test -f package/luci-app-adguardhome-tk/Makefile
+
+          # Use the project's official integration script. It detects the
+          # source kernel/firewall versions and applies the matching patches.
+          curl -fsSL \
+            https://raw.githubusercontent.com/mufeng05/turboacc/main/add_turboacc.sh \
+            -o "${RUNNER_TEMP}/add_turboacc.sh"
+          bash "${RUNNER_TEMP}/add_turboacc.sh"
+
+          test -f package/turboacc/luci-app-turboacc/Makefile
+          test -d target/linux/generic/hack-6.12
+
+      - name: Configure R3G firmware
+        env:
+          ENABLE_OPENAPPFILTER: ${{ inputs.enable_openappfilter || false }}
+          ENABLE_EASYTIER: ${{ inputs.enable_easytier || false }}
+          ENABLE_QMODEM: ${{ inputs.enable_qmodem || false }}
+          ENABLE_QMODEM_TTL_FW4: ${{ inputs.enable_qmodem_ttl_fw4 || false }}
+        run: |
+          cd openwrt
+
+          cat > .config <<'CONFIG_EOF'
+          # Enable ccache; the Actions cache step persists compiler objects
+          # between runs while ccache validates compiler/options safely.
+          CONFIG_CCACHE=y
+
+          # Xiaomi Mi Router 3G first generation (NAND), ramips/mt7621
+          CONFIG_TARGET_ramips=y
+          CONFIG_TARGET_ramips_mt7621=y
+          CONFIG_TARGET_ramips_mt7621_DEVICE_xiaomi_mi-router-3g=y
+
+          # LuCI, Chinese language and Argon 3.x
+          CONFIG_PACKAGE_luci=y
+          CONFIG_LUCI_LANG_zh_Hans=y
+          CONFIG_PACKAGE_luci-theme-argon=y
+          CONFIG_PACKAGE_luci-i18n-argon-config-zh-cn=y
+          CONFIG_PACKAGE_luci-i18n-base-zh-cn=y
+          CONFIG_PACKAGE_luci-i18n-firewall-zh-cn=y
+
+          # R3G memory helper
+          CONFIG_PACKAGE_kmod-zram=y
+          CONFIG_PACKAGE_zram-swap=y
+
+          # UDX710 USB network modes: NCM / ECM / RNDIS; MBIM as fallback
+          # Generic USB serial/AT support is included for optional QModem.
+          CONFIG_PACKAGE_kmod-usb2=y
+          CONFIG_PACKAGE_kmod-usb3=y
+          CONFIG_PACKAGE_kmod-usb-net=y
+          CONFIG_PACKAGE_kmod-usb-net-cdc-ncm=y
+          CONFIG_PACKAGE_kmod-usb-net-cdc-ether=y
+          CONFIG_PACKAGE_kmod-usb-net-rndis=y
+          CONFIG_PACKAGE_kmod-usb-net-cdc-mbim=y
+          CONFIG_PACKAGE_kmod-usb-wdm=y
+          CONFIG_PACKAGE_kmod-usb-serial=y
+          CONFIG_PACKAGE_kmod-usb-serial-wwan=y
+          CONFIG_PACKAGE_kmod-usb-serial-option=y
+          CONFIG_PACKAGE_kmod-usb-acm=y
+          CONFIG_PACKAGE_usb-modeswitch=y
+          CONFIG_PACKAGE_usbutils=y
+
+          # WAN protocols and nftables-native multi-WAN
+          CONFIG_PACKAGE_ppp=y
+          CONFIG_PACKAGE_ppp-mod-pppoe=y
+          CONFIG_PACKAGE_luci-proto-ppp=y
+          CONFIG_PACKAGE_luci-proto-ncm=y
+          CONFIG_PACKAGE_luci-proto-mbim=y
+          CONFIG_PACKAGE_luci-proto-qmi=y
+          CONFIG_PACKAGE_mwan3=y
+          CONFIG_PACKAGE_luci-app-mwan3=y
+          CONFIG_PACKAGE_luci-i18n-mwan3-zh-cn=y
+
+          # WireGuard is included by default (IPv4/IPv6 capable).
+          # This installs support only; no peer keys, interface or firewall
+          # ports are created automatically.
+          CONFIG_PACKAGE_kmod-wireguard=y
+          CONFIG_PACKAGE_wireguard-tools=y
+          CONFIG_PACKAGE_luci-proto-wireguard=y
+
+          # DNS: w9315273 AdGuardHome panel + SmartDNS
+          CONFIG_PACKAGE_luci-app-adguardhome-tk=y
+          CONFIG_PACKAGE_luci-i18n-adguardhome-tk-zh-cn=y
+          CONFIG_PACKAGE_flock=y
+          CONFIG_PACKAGE_tar=y
+          CONFIG_PACKAGE_smartdns=y
+          CONFIG_PACKAGE_luci-app-smartdns=y
+          CONFIG_PACKAGE_luci-i18n-smartdns-zh-cn=y
+
+          # TurboACC / firewall4 / FullCone / BBR
+          CONFIG_PACKAGE_luci-app-turboacc=y
+          CONFIG_PACKAGE_kmod-nft-fullcone=y
+          CONFIG_PACKAGE_kmod-nft-offload=y
+          CONFIG_PACKAGE_kmod-tcp-bbr=y
+
+          # UPnP is installed but remains disabled until configured by the user.
+          CONFIG_PACKAGE_miniupnpd-nftables=y
+          CONFIG_PACKAGE_luci-app-upnp=y
+          CONFIG_PACKAGE_luci-i18n-upnp-zh-cn=y
+
+          # Monitoring: Netdata + per-device/per-interface traffic statistics
+          CONFIG_PACKAGE_netdata=y
+          CONFIG_PACKAGE_luci-app-netdata=y
+          CONFIG_PACKAGE_luci-i18n-netdata-zh-cn=y
+          CONFIG_PACKAGE_nlbwmon=y
+          CONFIG_PACKAGE_luci-app-nlbwmon=y
+          CONFIG_PACKAGE_luci-i18n-nlbwmon-zh-cn=y
+          CONFIG_PACKAGE_vnstat2=y
+          CONFIG_PACKAGE_vnstati2=y
+          CONFIG_PACKAGE_luci-app-vnstat2=y
+          CONFIG_PACKAGE_luci-i18n-vnstat2-zh-cn=y
+
+          # Recovery / convenience
+          CONFIG_PACKAGE_watchcat=y
+          CONFIG_PACKAGE_luci-app-watchcat=y
+          CONFIG_PACKAGE_luci-app-wol=y
+          CONFIG_PACKAGE_luci-app-ttyd=y
+          CONFIG_PACKAGE_luci-i18n-ttyd-zh-cn=y
+
+          # Optional USB storage (no Samba/FTP server)
+          CONFIG_PACKAGE_block-mount=y
+          CONFIG_PACKAGE_luci-app-diskman=y
+          CONFIG_PACKAGE_luci-i18n-diskman-zh-cn=y
+          CONFIG_PACKAGE_kmod-usb-storage=y
+          CONFIG_PACKAGE_kmod-usb-storage-uas=y
+          CONFIG_PACKAGE_kmod-fs-ext4=y
+          CONFIG_PACKAGE_kmod-fs-exfat=y
+          CONFIG_PACKAGE_kmod-fs-ntfs3=y
+          CONFIG_PACKAGE_kmod-fs-vfat=y
+          CONFIG_PACKAGE_dosfstools=y
+          CONFIG_PACKAGE_e2fsprogs=y
+
+          # Diagnostics and maintenance
+          CONFIG_PACKAGE_curl=y
+          CONFIG_PACKAGE_nano=y
+          CONFIG_PACKAGE_htop=y
+          CONFIG_PACKAGE_ethtool=y
+          CONFIG_PACKAGE_ip-full=y
+          CONFIG_PACKAGE_tcpdump-mini=y
+          CONFIG_PACKAGE_conntrack=y
+          CONFIG_PACKAGE_iperf3=y
+          CONFIG_PACKAGE_openssl-util=y
+          CONFIG_PACKAGE_lsblk=y
+          CONFIG_EOF
+
+          # Optional builds are controlled by the GitHub Actions Run workflow form.
+          if [ "${ENABLE_OPENAPPFILTER:-false}" = "true" ]; then
+            echo 'CONFIG_PACKAGE_luci-app-oaf=y' >> .config
+          fi
+
+          # EasyTier is optional. The core and CLI are preinstalled in the
+          # firmware, while luci-app-easytier provides browser-based control.
+          # No manual binary upload is needed after flashing.
+          if [ "${ENABLE_EASYTIER:-false}" = "true" ]; then
+            cat >> .config <<'EASYTIER_EOF'
+          CONFIG_PACKAGE_kmod-tun=y
+          CONFIG_PACKAGE_easytier-noweb=y
+          CONFIG_PACKAGE_luci-app-easytier=y
+          CONFIG_PACKAGE_luci-i18n-easytier-zh-cn=y
+          EASYTIER_EOF
+          fi
+
+          # TTL FW4 requires QModem; enabling TTL automatically enables the
+          # QModem daemon and the Next LuCI interface as well.
+          if [ "${ENABLE_QMODEM:-false}" = "true" ] || \
+             [ "${ENABLE_QMODEM_TTL_FW4:-false}" = "true" ]; then
+            cat >> .config <<'QMODEM_EOF'
+          CONFIG_PACKAGE_qmodem=y
+          CONFIG_PACKAGE_luci-app-qmodem-next=y
+          QMODEM_EOF
+          fi
+
+          if [ "${ENABLE_QMODEM_TTL_FW4:-false}" = "true" ]; then
+            echo 'CONFIG_PACKAGE_luci-app-qmodem-ttlfw4=y' >> .config
+          fi
+
+          # Keep TurboACC installed and configurable. For a gateway using
+          # mwan3, start with flow offloading off; test it later before enabling.
+          mkdir -p package/base-files/files/etc/uci-defaults
+          cat > package/base-files/files/etc/uci-defaults/98-r3g-mwan-safe <<'UCI_EOF'
+          #!/bin/sh
+          uci -q set firewall.@defaults[0].flow_offloading='0'
+          uci -q set firewall.@defaults[0].flow_offloading_hw='0'
+          uci -q commit firewall
+          # Keep Netdata running so CPU/RAM/network history is available
+          # immediately when troubleshooting; its dashboard listens on :19999.
+          if [ -x /etc/init.d/netdata ]; then
+            /etc/init.d/netdata enable
+          fi
+          exit 0
+          UCI_EOF
+          chmod 0755 package/base-files/files/etc/uci-defaults/98-r3g-mwan-safe
+
+          make defconfig
+
+          # Fail with the dependency menu when the TK panel is removed by Kconfig.
+          if ! grep -qx 'CONFIG_PACKAGE_luci-app-adguardhome-tk=y' .config; then
+            echo 'ERROR: TK AdGuardHome panel did not survive make defconfig.'
+            echo '===== AdGuardHome-related .config entries ====='
+            grep -E '^(CONFIG_PACKAGE_(luci-app-adguardhome|luci-i18n-adguardhome|luci-base|rpcd-mod-ucode|ucode-mod-uloop|uclient-fetch|jsonfilter|flock|ca-bundle|libustream-mbedtls|tar)=y|# CONFIG_PACKAGE_(luci-app-adguardhome|luci-i18n-adguardhome|luci-base|rpcd-mod-ucode|ucode-mod-uloop|uclient-fetch|jsonfilter|flock|ca-bundle|libustream-mbedtls|tar) is not set)' .config || true
+            echo '===== TK package Kconfig definition ====='
+            grep -n -A24 -B2 '^config PACKAGE_luci-app-adguardhome-tk$' tmp/.config-package.in || true
+            exit 1
+          fi
+
+          echo '===== Target profile ====='
+          grep -E '^CONFIG_TARGET_(ramips|ramips_mt7621|ramips_mt7621_DEVICE_xiaomi_mi-router-3g)=y$' .config
+
+          echo '===== Verify required package selections ====='
+          required_symbols=(
+            CONFIG_PACKAGE_luci-theme-argon
+            CONFIG_PACKAGE_kmod-usb-net-cdc-ncm
+            CONFIG_PACKAGE_kmod-usb-net-cdc-ether
+            CONFIG_PACKAGE_kmod-usb-net-rndis
+            CONFIG_PACKAGE_mwan3
+            CONFIG_PACKAGE_luci-app-mwan3
+            CONFIG_PACKAGE_kmod-wireguard
+            CONFIG_PACKAGE_wireguard-tools
+            CONFIG_PACKAGE_luci-proto-wireguard
+            CONFIG_PACKAGE_luci-app-adguardhome-tk
+            CONFIG_PACKAGE_luci-i18n-adguardhome-tk-zh-cn
+            CONFIG_PACKAGE_flock
+            CONFIG_PACKAGE_tar
+            CONFIG_PACKAGE_smartdns
+            CONFIG_PACKAGE_luci-app-smartdns
+            CONFIG_PACKAGE_luci-app-turboacc
+            CONFIG_PACKAGE_kmod-nft-fullcone
+            CONFIG_PACKAGE_kmod-nft-offload
+            CONFIG_PACKAGE_netdata
+            CONFIG_PACKAGE_luci-app-netdata
+            CONFIG_PACKAGE_luci-app-upnp
+            CONFIG_PACKAGE_luci-app-vnstat2
+          )
+          for symbol in "${required_symbols[@]}"; do
+            if ! grep -qx "${symbol}=y" .config; then
+              echo "ERROR: ${symbol} was not selected by Kconfig. Check the package source/feed."
+              exit 1
+            fi
+          done
+
+          if [ "${ENABLE_OPENAPPFILTER:-false}" = "true" ]; then
+            for symbol in \
+              CONFIG_PACKAGE_luci-app-oaf \
+              CONFIG_PACKAGE_appfilter \
+              CONFIG_PACKAGE_kmod-oaf; do
+              if ! grep -qx "${symbol}=y" .config; then
+                echo "ERROR: ${symbol} was selected through OpenAppFilter but did not survive make defconfig."
+                exit 1
+              fi
+            done
+          fi
+
+          if [ "${ENABLE_EASYTIER:-false}" = "true" ]; then
+            for symbol in \
+              CONFIG_PACKAGE_kmod-tun \
+              CONFIG_PACKAGE_easytier-noweb \
+              CONFIG_PACKAGE_luci-app-easytier \
+              CONFIG_PACKAGE_luci-i18n-easytier-zh-cn; do
+              if ! grep -qx "${symbol}=y" .config; then
+                echo "ERROR: ${symbol} was selected but did not survive make defconfig."
+                exit 1
+              fi
+            done
+          fi
+
+          if [ "${ENABLE_QMODEM:-false}" = "true" ] || \
+             [ "${ENABLE_QMODEM_TTL_FW4:-false}" = "true" ]; then
+            for symbol in CONFIG_PACKAGE_qmodem CONFIG_PACKAGE_luci-app-qmodem-next; do
+              if ! grep -qx "${symbol}=y" .config; then
+                echo "ERROR: ${symbol} was selected but did not survive make defconfig."
+                exit 1
+              fi
+            done
+          fi
+
+          if [ "${ENABLE_QMODEM_TTL_FW4:-false}" = "true" ] && \
+             ! grep -qx 'CONFIG_PACKAGE_luci-app-qmodem-ttlfw4=y' .config; then
+            echo 'ERROR: luci-app-qmodem-ttlfw4 did not survive make defconfig.'
+            exit 1
+          fi
+
+          if grep -qx 'CONFIG_PACKAGE_luci-app-qmodem=y' .config && \
+             grep -qx 'CONFIG_PACKAGE_luci-app-qmodem-next=y' .config; then
+            echo 'ERROR: Legacy QModem LuCI and QModem Next must not be installed together.'
+            exit 1
+          fi
+
+          {
+            echo '### R3G optional build features'
+            echo "- OpenAppFilter oaf-v7.0.2: ${ENABLE_OPENAPPFILTER:-false}"
+            echo "- EasyTier (core + LuCI Web manager): ${ENABLE_EASYTIER:-false}"
+            echo '- WireGuard: enabled (kmod + tools + LuCI protocol)'
+            echo "- QModem Next: $([ "${ENABLE_QMODEM:-false}" = true ] || [ "${ENABLE_QMODEM_TTL_FW4:-false}" = true ] && echo true || echo false)"
+            echo "- QModem TTL FW4: ${ENABLE_QMODEM_TTL_FW4:-false}"
+            echo '- Netdata: enabled'
+            echo '- UPnP: installed; service not automatically enabled'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          mkdir -p bin/targets/ramips/mt7621
+          cp .config bin/targets/ramips/mt7621/r3g-build.config
+
+      # Fingerprint every meaningful build input before deciding whether an
+      # already-built firmware image can be reused. Exact firmware cache has
+      # NO restore-keys: a near match must never be flashed as if it were exact.
+      - name: Calculate exact firmware fingerprint
+        id: firmware-fingerprint
+        run: |
+          cd openwrt
+          {
+            echo "immortalwrt=$(git rev-parse HEAD)"
+            echo "workflow_repo=$(git -C "$GITHUB_WORKSPACE" rev-parse HEAD)"
+            echo "config=$(sha256sum .config | awk '{print $1}')"
+            echo "feeds_conf=$(sha256sum feeds.conf.default | awk '{print $1}')"
+            echo "turboacc_script=$(sha256sum "${RUNNER_TEMP}/add_turboacc.sh" | awk '{print $1}')"
+            echo "compiler_gcc=$(gcc -dumpversion)"
+            echo "compiler_clang=$(clang --version | head -n 1)"
+            echo "openwrt_tracked_diff=$(git diff --binary HEAD | sha256sum | awk '{print $1}')"
+            echo "workflow_diff=$(git -C "$GITHUB_WORKSPACE" diff --binary HEAD | sha256sum | awk '{print $1}')"
+            # Include every feed/custom package Git revision, including optional
+            # OpenAppFilter, EasyTier and QModem repositories when enabled.
+            find feeds package -name .git \( -type d -o -type f \) -print0 | sort -z | \
+              while IFS= read -r -d '' marker; do
+                repo="${marker%/.git}"
+                if [ -d "$repo" ]; then
+                  printf '%s=%s\n' "$repo" "$(git -C "$repo" rev-parse HEAD)"
+                fi
+              done
+            # Also fingerprint untracked package/source files copied or created
+            # by integration scripts; these are not covered by Git commit IDs.
+            git ls-files --others --exclude-standard -z | sort -z | \
+              while IFS= read -r -d '' file; do
+                [ -f "$file" ] && sha256sum "$file"
+              done
+          } > "${RUNNER_TEMP}/r3g-firmware-inputs.txt"
+          FINGERPRINT="$(sha256sum "${RUNNER_TEMP}/r3g-firmware-inputs.txt" | awk '{print $1}')"
+          echo "hash=${FINGERPRINT}" >> "$GITHUB_OUTPUT"
+          echo "Firmware cache fingerprint: ${FINGERPRINT}"
+
+      # Exact-match firmware cache: when the source revisions, workflow,
+      # toolchain and final .config all match, reuse the already-built files
+      # and skip compilation. No restore-keys are deliberately configured.
+      - name: Restore exact matching R3G firmware
+        id: firmware-cache
+        uses: actions/cache@v4
+        with:
+          path: openwrt/bin/targets/ramips/mt7621
+          key: r3g-firmware-${{ runner.os }}-${{ steps.firmware-fingerprint.outputs.hash }}
+
+      # Reuse downloaded source archives and compiler objects from previous
+      # runs. A unique run key allows the cache to be refreshed; restore-keys
+      # selects the newest compatible R3G/25.12.2 cache. We intentionally do
+      # not cache build_dir/staging_dir: stale OpenWrt build products can
+      # survive package/config changes and cause hard-to-debug firmware bugs.
+      - name: Restore OpenWrt download and compiler caches
+        uses: actions/cache@v4
+        with:
+          path: |
+            openwrt/dl
+            .ccache
+          key: r3g-v25.12.2-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            r3g-v25.12.2-${{ runner.os }}-
+
+      - name: Download source packages
+        if: ${{ steps.firmware-cache.outputs.cache-hit != 'true' }}
+        run: |
+          cd openwrt
+          make download -j"$(nproc)"
+
+      - name: Compile firmware
+        if: ${{ steps.firmware-cache.outputs.cache-hit != 'true' }}
+        run: |
+          cd openwrt
+          make -j"$(nproc)" || make -j1 V=s
+          echo '===== ccache statistics ====='
+          ccache -s || true
+
+      - name: Report firmware cache result
+        if: always()
+        run: |
+          if [ "${{ steps.firmware-cache.outputs.cache-hit }}" = "true" ]; then
+            echo 'Exact firmware cache hit: reused the previous R3G build; compilation skipped.'
+          else
+            echo 'Exact firmware cache miss: built firmware from source; the result will be cached after a successful run.'
+          fi
+
+      - name: Generate checksums
+        if: success()
+        run: |
+          cd openwrt/bin/targets/ramips/mt7621
+          sha256sum *xiaomi_mi-router-3g* > r3g-sha256sums.txt
+
+      - name: Upload R3G firmware and build configuration
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ImmortalWrt-R3G-Ultimate-v25.12.2
+          path: |
+            openwrt/bin/targets/ramips/mt7621/*xiaomi_mi-router-3g*
+            openwrt/bin/targets/ramips/mt7621/sha256sums
+            openwrt/bin/targets/ramips/mt7621/r3g-sha256sums.txt
+            openwrt/bin/targets/ramips/mt7621/config.buildinfo
+            openwrt/bin/targets/ramips/mt7621/feeds.buildinfo
+            openwrt/bin/targets/ramips/mt7621/r3g-build.config
+          if-no-files-found: error
+          retention-days: 14
