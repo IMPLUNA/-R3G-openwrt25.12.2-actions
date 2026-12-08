@@ -1,0 +1,71 @@
+name: Clear R3G Old Actions Caches
+
+on:
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: read
+
+concurrency:
+  group: clear-r3g-old-actions-caches
+  cancel-in-progress: false
+
+jobs:
+  clear-old-cache:
+    name: Clear old run-specific caches
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Find and delete old R3G caches
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+
+            // Match only the old cache-key format:
+            // r3g-v25.12.2-Linux-<run_id>-<run_attempt>
+            // Content-hash caches and firmware caches are deliberately excluded.
+            const oldKeyPattern = /^r3g-v25\.12\.2-[^-]+-\d+-\d+$/;
+
+            const caches = await github.paginate(
+              github.rest.actions.getActionsCacheList,
+              {
+                owner,
+                repo,
+                per_page: 100
+              }
+            );
+
+            const targets = caches.filter(cache => oldKeyPattern.test(cache.key));
+
+            core.info(`Total repository caches found: ${caches.length}`);
+            core.info(`Old run-specific R3G caches matched: ${targets.length}`);
+
+            if (targets.length === 0) {
+              core.info('No old run-specific R3G caches found. Nothing to delete.');
+              return;
+            }
+
+            const totalBytes = targets.reduce(
+              (sum, cache) => sum + (cache.size_in_bytes || 0),
+              0
+            );
+
+            for (const cache of targets) {
+              core.info(
+                `Deleting cache ID=${cache.id}, size=${cache.size_in_bytes}, key=${cache.key}`
+              );
+
+              await github.rest.actions.deleteActionsCacheById({
+                owner,
+                repo,
+                cache_id: cache.id
+              });
+            }
+
+            core.notice(
+              `Deleted ${targets.length} old R3G caches; their combined reported size was ${(totalBytes / 1024 / 1024 / 1024).toFixed(2)} GiB.`
+            );
