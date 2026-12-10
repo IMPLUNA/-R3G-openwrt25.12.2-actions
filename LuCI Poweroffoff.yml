@@ -1,0 +1,26 @@
+      - name: Add LuCI Poweroff Plugin
+        run: |
+          cp -a "$GITHUB_WORKSPACE/luci-app-poweroff" openwrt/package/luci-app-poweroff
+
+      - name: Compile LuCI Poweroff APK
+        run: |
+          cd openwrt
+          make package/luci-app-poweroff/compile V=s -j1
+
+      - name: Collect Poweroff APK
+        run: |
+          mkdir -p openwrt/dist
+          find openwrt/bin -type f \
+            -name 'luci-app-poweroff*.apk' \
+            -exec cp -v {} openwrt/dist/ \;
+
+          echo "========== APK OUTPUT =========="
+          ls -lh openwrt/dist/
+
+      - name: Upload Poweroff APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: luci-app-poweroff-mipsel_24kc
+          path: openwrt/dist/*.apk
+          if-no-files-found: error
+          retention-days: 30
