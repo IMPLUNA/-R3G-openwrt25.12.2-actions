@@ -61,11 +61,6 @@ permissions:
   actions: write
   contents: read
 
-# Queue V1.14 builds so a newer push does not cancel an active firmware build.
-concurrency:
-  group: r3g-firmware-v1.14
-  cancel-in-progress: false
-
 env:
   IMMORTALWRT_REPO: https://github.com/immortalwrt/immortalwrt.git
   IMMORTALWRT_TAG: v25.12.2
