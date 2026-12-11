@@ -1235,11 +1235,27 @@ jobs:
             fi
           fi
 
+          # nlbwmon dumps the conntrack table through a Netlink socket. Its
+          # upstream 512 KiB receive buffer can overflow on busy routers; use
+          # 1 MiB and raise the kernel cap so the requested buffer is honored.
+          if [ -x /etc/init.d/nlbwmon ]; then
+            SYSCTL_CONF=/etc/sysctl.conf
+            touch "$SYSCTL_CONF"
+            if grep -qE '^[[:space:]]*net\.core\.rmem_max[[:space:]]*=' "$SYSCTL_CONF"; then
+              sed -i 's/^[[:space:]]*net\.core\.rmem_max[[:space:]]*=.*/net.core.rmem_max = 4194304/' "$SYSCTL_CONF"
+            else
+              printf '\nnet.core.rmem_max = 4194304\n' >> "$SYSCTL_CONF"
+            fi
+            sysctl -w net.core.rmem_max=4194304 >/dev/null
+            uci -q set 'nlbwmon.@nlbwmon[0].netlink_buffer_size=1048576'
+            uci -q commit nlbwmon
+          fi
+
           # Lightweight traffic accounting; Netdata is deliberately enabled too
           # because the owner wants its live CPU/RAM/network dashboard at boot.
           if [ -x /etc/init.d/nlbwmon ]; then
             /etc/init.d/nlbwmon enable >/dev/null 2>&1 || true
-            /etc/init.d/nlbwmon start >/dev/null 2>&1 || true
+            /etc/init.d/nlbwmon restart >/dev/null 2>&1 || /etc/init.d/nlbwmon start >/dev/null 2>&1 || true
           fi
           if [ -x /etc/init.d/vnstat ]; then
             /etc/init.d/vnstat enable >/dev/null 2>&1 || true
