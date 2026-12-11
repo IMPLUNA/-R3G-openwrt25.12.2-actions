@@ -1901,6 +1901,18 @@ jobs:
             echo '===== Failed package/host targets ====='
             grep -E 'make\[[0-9]+\]: \*\*\*|Error [0-9]+|FAILED:|fatal error:|error:' \
               "$RUNNER_TEMP/r3g-buildroot.log" | tail -n 100 || true
+            echo '===== Re-run package installation serially with verbose diagnostics ====='
+            set +e
+            set -o pipefail
+            make package/install V=s -j1 2>&1 | tee "$RUNNER_TEMP/r3g-package-install-verbose.log"
+            INSTALL_RC=${PIPESTATUS[0]}
+            set -e
+            if [ "$INSTALL_RC" -ne 0 ]; then
+              echo "ERROR: verbose package/install diagnostic failed (exit ${INSTALL_RC})."
+              tail -n 300 "$RUNNER_TEMP/r3g-package-install-verbose.log" || true
+            else
+              echo 'Verbose package/install retry passed; original failure may be intermittent or parallel-only.'
+            fi
             echo '===== Buildroot log tail ====='
             tail -n 240 "$RUNNER_TEMP/r3g-buildroot.log" || true
             exit "$BUILD_RC"
