@@ -1,4 +1,4 @@
-name: impwrt-V1.15script
+﻿name: impwrt-V1.15script
 
 on:
   workflow_dispatch:
@@ -629,7 +629,7 @@ jobs:
           <%+footer%>
           EOF
 
-          # Standalone package: real GPIO12-backed VBUS regulator on/off switch.
+          # Standalone package: R3G VBUS control, USB RNDIS reconnect, and recovery watchdogs.
           mkdir -p package/luci-app-usbpower/luasrc/controller package/luci-app-usbpower/luasrc/view package/luci-app-usbpower/root/etc/init.d package/luci-app-usbpower/root/usr/sbin
           cat > package/luci-app-usbpower/Makefile <<'EOF'
           include $(TOPDIR)/rules.mk
@@ -642,7 +642,7 @@ jobs:
             SECTION:=luci
             CATEGORY:=LuCI
             SUBMENU:=3. Applications
-            TITLE:=R3G USB VBUS Power Switch
+            TITLE:=R3G USB Power and Network Recovery
             # mwan3 requires ip-full, which conflicts with ip-tiny in APK.
             # Reuse the already selected full iproute2 package consistently.
             DEPENDS:=+luci-base +ip-full
@@ -650,7 +650,7 @@ jobs:
           endef
 
           define Package/luci-app-usbpower/description
-           LuCI USB VBUS switch and optional USB-network IPv4 recovery watchdog for Xiaomi Mi Router 3G.
+           LuCI USB VBUS control, RNDIS reconnect, and independent USB recovery watchdogs for Xiaomi Mi Router 3G.
           endef
 
           define Build/Compile
@@ -663,7 +663,10 @@ jobs:
           	$(INSTALL_DATA) ./luasrc/view/usbpower.htm $(1)/usr/lib/lua/luci/view/usbpower.htm
           	$(INSTALL_DIR) $(1)/etc/init.d $(1)/usr/sbin
           	$(INSTALL_BIN) ./root/etc/init.d/usbpower-watchdog $(1)/etc/init.d/usbpower-watchdog
+          $(INSTALL_BIN)  ./root/etc/init.d/usbnet-watchdog $(1)/etc/init.d/usbnet-watchdog
           	$(INSTALL_BIN) ./root/usr/sbin/usbpower-watchdog $(1)/usr/sbin/usbpower-watchdog
+          $(INSTALL_BIN)  ./root/usr/sbin/usbnet-watchdog $(1)/usr/sbin/usbnet-watchdog
+          $(INSTALL_BIN)  ./root/usr/sbin/r3g-usb-recovery $(1)/usr/sbin/r3g-usb-recovery
           endef
 
           $(eval $(call BuildPackage,luci-app-usbpower))
@@ -672,7 +675,8 @@ jobs:
           module("luci.controller.usbpower", package.seeall)
 
           local STATE_FILE = "/sys/devices/platform/usb-power-output/state"
-          local WATCHDOG_INIT = "/etc/init.d/usbpower-watchdog"
+          local VBUS_WATCHDOG_INIT = "/etc/init.d/usbpower-watchdog"
+          local NET_WATCHDOG_INIT = "/etc/init.d/usbnet-watchdog"
           local sys = require "luci.sys"
 
           local function read_state()
@@ -686,25 +690,40 @@ jobs:
           end
 
           local function write_state(value)
-              local f = io.open(STATE_FILE, "w")
-              if not f then return false end
-              local ok = f:write(value, "\n")
-              local closed = f:close()
-              return ok ~= nil and closed == true
+              local rc = sys.call("/usr/sbin/r3g-usb-recovery set-" .. value .. " >/dev/null 2>&1")
+              return rc == 0 and read_state() == value
           end
 
-          local function watchdog_enabled()
+          local function set_service(init, enable)
+              if enable then
+                  return sys.call(init .. " enable >/dev/null 2>&1 && " .. init .. " start >/dev/null 2>&1")
+              end
+              sys.call(init .. " stop >/dev/null 2>&1")
+              return sys.call(init .. " disable >/dev/null 2>&1")
+          end
+
+          local function reconnect_usb_network()
+              return sys.call("/usr/sbin/r3g-usb-recovery reconnect >/dev/null 2>&1")
+          end
+
+          local function vbus_watchdog_enabled()
               return sys.call("test -x /etc/rc.d/S95usbpower-watchdog") == 0
           end
 
+          local function net_watchdog_enabled()
+              return sys.call("test -x /etc/rc.d/S96usbnet-watchdog") == 0
+          end
+
           function index()
-              entry({"admin", "system", "usbpower"}, call("action"), _("USB 供电控制"), 91).leaf = true
+              entry({"admin", "system", "usbpower"}, call("action"), _("USB 供电与网络恢复"), 91).leaf = true
           end
 
           function action()
               local http = require "luci.http"
               local requested = http.formvalue("state")
-              local watchdog = http.formvalue("watchdog")
+              local watchdog_vbus = http.formvalue("watchdog_vbus")
+              local watchdog_net = http.formvalue("watchdog_net")
+              local reconnect = http.formvalue("reconnect")
               local message = nil
 
               if requested == "enabled" or requested == "disabled" then
@@ -713,17 +732,27 @@ jobs:
                   else
                       message = "USB 供电控制接口不可写，请检查 regulator-output 驱动是否加载。"
                   end
-              elseif watchdog == "enable" then
-                  local rc = sys.call(WATCHDOG_INIT .. " enable >/dev/null 2>&1 && " .. WATCHDOG_INIT .. " start >/dev/null 2>&1")
-                  message = rc == 0 and "USB 无 IP 自动恢复已开启，并设置为开机自启。" or "自动恢复服务启动失败，请检查系统日志。"
-              elseif watchdog == "disable" then
-                  local rc = sys.call(WATCHDOG_INIT .. " stop >/dev/null 2>&1; " .. WATCHDOG_INIT .. " disable >/dev/null 2>&1")
-                  message = rc == 0 and "USB 无 IP 自动恢复已关闭。" or "关闭自动恢复服务时发生错误。"
+              elseif reconnect == "run" then
+                  local rc = reconnect_usb_network()
+                  message = rc == 0 and "已请求 USB RNDIS 重新枚举，网络恢复可能需要几秒。" or "USB 网络重连失败，请检查 USB 网卡和系统日志。"
+              elseif watchdog_vbus == "enable" then
+                  local rc = set_service(VBUS_WATCHDOG_INIT, true)
+                  message = rc == 0 and "USB 无 IP 供电恢复已开启（每 30 秒检查，连续 5 分钟无 IPv4 后断电 15 秒再上电）。" or "USB 供电恢复服务启动失败，请检查系统日志。"
+              elseif watchdog_vbus == "disable" then
+                  local rc = set_service(VBUS_WATCHDOG_INIT, false)
+                  message = rc == 0 and "USB 无 IP 供电恢复已关闭。" or "关闭 USB 供电恢复服务时发生错误。"
+              elseif watchdog_net == "enable" then
+                  local rc = set_service(NET_WATCHDOG_INIT, true)
+                  message = rc == 0 and "USB 公网连通性恢复已开启（每 30 秒检查，连续 5 分钟 ping 失败后重连 RNDIS）。" or "USB 公网连通性恢复服务启动失败，请检查系统日志。"
+              elseif watchdog_net == "disable" then
+                  local rc = set_service(NET_WATCHDOG_INIT, false)
+                  message = rc == 0 and "USB 公网连通性恢复已关闭。" or "关闭 USB 公网连通性恢复服务时发生错误。"
               end
 
               luci.template.render("usbpower", {
                   state = read_state(),
-                  watchdog = watchdog_enabled(),
+                  watchdog_vbus = vbus_watchdog_enabled(),
+                  watchdog_net = net_watchdog_enabled(),
                   message = message
               })
           end
@@ -743,12 +772,119 @@ jobs:
               procd_close_instance
           }
           EOF
+          cat > package/luci-app-usbpower/root/etc/init.d/usbnet-watchdog <<'EOF'
+          #!/bin/sh /etc/rc.common
+          START=96
+          STOP=10
+          USE_PROCD=1
+
+          start_service() {
+              procd_open_instance
+              procd_set_param command /usr/sbin/usbnet-watchdog
+              procd_set_param respawn 3600 5 5
+              procd_set_param stdout 1
+              procd_set_param stderr 1
+              procd_close_instance
+          }
+          EOF
+          cat > package/luci-app-usbpower/root/usr/sbin/r3g-usb-recovery <<'EOF'
+          #!/bin/sh
+          set -eu
+
+          STATE_FILE="/sys/devices/platform/usb-power-output/state"
+          LOCK_DIR="/var/lock/r3g-usb-recovery.lock"
+
+          log() { logger -t r3g-usb-recovery "$*"; }
+          unlock() { rmdir "$LOCK_DIR" 2>/dev/null || true; }
+
+          acquire_lock() {
+              mkdir -p /var/lock
+              if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+                  log "Another USB recovery action is already running."
+                  return 1
+              fi
+              trap unlock EXIT
+              trap 'unlock; exit 1' HUP INT TERM
+          }
+
+          usb_authorization_files() {
+              for device_path in /sys/class/net/*/device; do
+                  [ -e "$device_path" ] || continue
+                  real_path="$(readlink -f "$device_path" 2>/dev/null || true)"
+                  case "$real_path" in
+                      */usb[0-9]*/*) ;;
+                      *) continue ;;
+                  esac
+                  usb_device_path="${real_path%/*}"
+                  usb_device_id="${usb_device_path##*/}"
+                  authorization="/sys/bus/usb/devices/$usb_device_id/authorized"
+                  [ -w "$authorization" ] || continue
+                  printf '%s\n' "$authorization"
+              done | sort -u
+          }
+
+          reconnect_usb_network() {
+              authorization_files="$(usb_authorization_files)"
+              [ -n "$authorization_files" ] || {
+                  log "No USB network device with an authorization control was found."
+                  return 1
+              }
+              for authorization in $authorization_files; do
+                  printf '0\n' > "$authorization" || return 1
+                  sleep 2
+                  printf '1\n' > "$authorization" || {
+                      log "ERROR: failed to reauthorize USB device via $authorization."
+                      return 1
+                  }
+                  log "USB device reauthorized via $authorization."
+              done
+          }
+
+          power_cycle_vbus() {
+              [ -e "$STATE_FILE" ] || {
+                  log "USB VBUS state file is missing."
+                  return 1
+              }
+              set_vbus_state disabled || return 1
+              sleep 15
+              set_vbus_state enabled || return 1
+              log "USB VBUS power-cycled for 15 seconds."
+          }
+
+          set_vbus_state() {
+              requested="$1"
+              [ -e "$STATE_FILE" ] || {
+                  log "USB VBUS state file is missing."
+                  return 1
+              }
+              printf '%s\n' "$requested" > "$STATE_FILE" || return 1
+              [ "$(cat "$STATE_FILE" 2>/dev/null)" = "$requested" ] || {
+                  log "ERROR: USB VBUS did not enter $requested state."
+                  return 1
+              }
+              log "USB VBUS set to $requested."
+          }
+
+          mode="${1:-}"
+          case "$mode" in
+              reconnect|power-cycle|set-enabled|set-disabled) ;;
+              *) echo "Usage: $0 {reconnect|power-cycle|set-enabled|set-disabled}" >&2; exit 2 ;;
+          esac
+
+          acquire_lock
+          case "$mode" in
+              reconnect) reconnect_usb_network ;;
+              power-cycle) power_cycle_vbus ;;
+              set-enabled) set_vbus_state enabled ;;
+              set-disabled) set_vbus_state disabled ;;
+          esac
+          EOF
           cat > package/luci-app-usbpower/root/usr/sbin/usbpower-watchdog <<'EOF'
           #!/bin/sh
           STATE_FILE="/sys/devices/platform/usb-power-output/state"
-          POLL_SECONDS=10
-          NO_IP_LIMIT=30
-          GRACE_TICKS=9
+          POLL_SECONDS=30
+          NO_IP_LIMIT=11
+          GRACE_TICKS=2
           no_ip_ticks=0
           grace_ticks=0
 
@@ -791,73 +927,191 @@ jobs:
               fi
 
               if [ "$no_ip_ticks" -ge "$NO_IP_LIMIT" ]; then
-                  log "No IPv4 on USB network device for 5 minutes; switching USB VBUS off for 15 seconds."
-                  if printf 'disabled\n' > "$STATE_FILE"; then
-                      sleep 15
-                      if printf 'enabled\n' > "$STATE_FILE"; then
-                          log "USB VBUS power-cycled; allowing 90 seconds for USB enumeration and DHCP."
-                      else
-                          log "ERROR: failed to restore USB VBUS power."
-                          exit 1
-                      fi
+                  log "No IPv4 on USB network device for 5 minutes; requesting a 15-second VBUS power cycle."
+                  if /usr/sbin/r3g-usb-recovery power-cycle; then
+                      log "USB VBUS recovery complete; allowing 90 seconds for enumeration and DHCP."
+                      no_ip_ticks=0
+                      grace_ticks="$GRACE_TICKS"
                   else
-                      log "ERROR: failed to switch USB VBUS off."
-                      exit 1
+                      log "ERROR: USB VBUS recovery failed or another recovery is running; will retry next poll."
+                      no_ip_ticks=$((NO_IP_LIMIT - 1))
                   fi
-                  no_ip_ticks=0
-                  grace_ticks="$GRACE_TICKS"
               fi
               sleep "$POLL_SECONDS"
+          done
+          EOF
+          cat > package/luci-app-usbpower/root/usr/sbin/usbnet-watchdog <<'EOF'
+          #!/bin/sh
+          POLL_SECONDS=30
+          FAILURE_LIMIT=10
+          GRACE_TICKS=2
+          failure_ticks=0
+          grace_ticks=0
+
+          log() { logger -t usbnet-watchdog "$*"; }
+
+          usb_netdev_with_ipv4() {
+              for device_path in /sys/class/net/*/device; do
+                  [ -e "$device_path" ] || continue
+                  real_path="$(readlink -f "$device_path" 2>/dev/null)"
+                  case "$real_path" in
+                      */usb[0-9]*/*) ;;
+                      *) continue ;;
+                  esac
+                  dev="${device_path%/device}"
+                  dev="${dev##*/}"
+                  if ip -4 -o addr show dev "$dev" scope global 2>/dev/null | awk '$3 == "inet" { split($4, a, "/"); if (a[1] != "0.0.0.0") found=1 } END { exit !found }'; then
+                      printf '%s\n' "$dev"
+                      return 0
+                  fi
+              done
+              return 1
+          }
+
+          log "Started: checking USB-network connectivity to 8.8.8.8 every 30 seconds."
+          while :; do
+              sleep "$POLL_SECONDS"
+
+              if [ "$grace_ticks" -gt 0 ]; then
+                  grace_ticks=$((grace_ticks - 1))
+                  continue
+              fi
+
+              if usb_dev="$(usb_netdev_with_ipv4)"; then
+                  if ping -I "$usb_dev" -c 1 -W 2 8.8.8.8 >/dev/null 2>&1; then
+                      failure_ticks=0
+                  else
+                      failure_ticks=$((failure_ticks + 1))
+                  fi
+              else
+                  # The VBUS watchdog owns the no-IPv4 recovery path.
+                  failure_ticks=0
+              fi
+
+              if [ "$failure_ticks" -ge "$FAILURE_LIMIT" ]; then
+                  log "USB network has IPv4 but ping to 8.8.8.8 failed for 5 minutes; requesting RNDIS re-enumeration."
+                  if /usr/sbin/r3g-usb-recovery reconnect; then
+                      log "RNDIS re-enumeration requested; allowing 90 seconds for the link to recover."
+                      failure_ticks=0
+                      grace_ticks="$GRACE_TICKS"
+                  else
+                      log "ERROR: RNDIS reconnect failed or another recovery is running; will retry next poll."
+                      failure_ticks=$((FAILURE_LIMIT - 1))
+                  fi
+              fi
           done
           EOF
 
           cat > package/luci-app-usbpower/luasrc/view/usbpower.htm <<'EOF'
           <%+header%>
-          <h2>USB 供电与自动恢复</h2>
-          <% if message then %><div class="alert-message"><%=message%></div><% end %>
-          <div style="display:flex;flex-wrap:wrap;gap:20px;align-items:flex-start">
-            <section class="cbi-section" style="flex:1;min-width:260px">
-              <h3>USB 供电开关</h3>
-              <p>当前 USB VBUS 状态：
-                <% if state == "enabled" then %><strong style="color:green">已开启</strong>
-                <% elseif state == "disabled" then %><strong style="color:red">已关闭</strong>
-                <% else %><strong>接口不可用</strong><% end %>
-              </p>
-              <% if state == "enabled" then %>
-              <form method="post">
-                <input type="hidden" name="token" value="<%=token%>" />
-                <button class="cbi-button cbi-button-remove" type="submit" name="state" value="disabled"
-                  onclick="return confirm('关闭 USB 供电后，USB 设备会断电并断开。确定继续吗？');">关闭 USB 供电</button>
-              </form>
-              <% elseif state == "disabled" then %>
-              <form method="post">
-                <input type="hidden" name="token" value="<%=token%>" />
-                <button class="cbi-button cbi-button-action" type="submit" name="state" value="enabled">开启 USB 供电</button>
-              </form>
-              <% else %>
-              <p>没有检测到 /sys/devices/platform/usb-power-output/state，供电开关不可用。</p>
-              <% end %>
-            </section>
-            <section class="cbi-section" style="flex:1;min-width:260px">
-              <h3>USB 无 IP 自动恢复</h3>
-              <p>监测 USB 总线下的网卡；连续 5 分钟没有有效 IPv4 地址时，自动断电 15 秒再上电。</p>
-              <p>当前状态：
-                <% if watchdog then %><strong style="color:green">已开启（开机自启）</strong>
-                <% else %><strong>未开启</strong><% end %>
-              </p>
-              <% if watchdog then %>
-              <form method="post">
-                <input type="hidden" name="token" value="<%=token%>" />
-                <button class="cbi-button cbi-button-remove" type="submit" name="watchdog" value="disable"
-                  onclick="return confirm('关闭自动恢复后，USB 无 IP 时将不再自动重启供电。确定关闭吗？');">关闭自动恢复</button>
-              </form>
-              <% else %>
-              <form method="post">
-                <input type="hidden" name="token" value="<%=token%>" />
-                <button class="cbi-button cbi-button-action" type="submit" name="watchdog" value="enable">开启自动恢复</button>
-              </form>
-              <% end %>
-            </section>
+          <style>
+            .r3g-usb-page { max-width: 1040px; margin: 0 auto; }
+            .r3g-usb-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+            .r3g-usb-card { box-sizing: border-box; display: flex; flex-direction: column; min-height: 230px; padding: 18px; border: 1px solid rgba(127,127,127,.28); border-radius: 10px; background: var(--background-color, rgba(127,127,127,.04)); }
+            .r3g-usb-card h3 { margin: 0 0 10px; }
+            .r3g-usb-desc { min-height: 3.2em; margin: 0 0 18px; line-height: 1.6; opacity: .78; }
+            .r3g-usb-row { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-top: auto; padding-top: 14px; border-top: 1px solid rgba(127,127,127,.2); }
+            .r3g-usb-state { display: flex; min-width: 0; flex-direction: column; gap: 5px; }
+            .r3g-usb-state-label { font-size: .86em; opacity: .7; }
+            .r3g-usb-badge { display: inline-flex; width: fit-content; align-items: center; border-radius: 999px; padding: 3px 10px; background: rgba(127,127,127,.13); font-size: .92em; }
+            .r3g-usb-badge.is-on { color: #16803c; background: rgba(34,197,94,.13); }
+            .r3g-usb-badge.is-off { color: #a15c00; background: rgba(245,158,11,.14); }
+            .r3g-usb-control { display: flex; width: 156px; flex: 0 0 156px; justify-content: flex-end; }
+            .r3g-usb-form { margin: 0; }
+            .r3g-usb-action { box-sizing: border-box; display: inline-flex; width: 156px; min-height: 40px; align-items: center; justify-content: center; border: 1px solid rgba(127,127,127,.38); border-radius: 6px; background: transparent; color: inherit; cursor: pointer; }
+            .r3g-usb-action:hover { background: rgba(127,127,127,.1); }
+            .r3g-usb-switch { display: inline-flex; width: 156px; align-items: center; justify-content: flex-end; gap: 9px; padding: 4px 0 4px 6px; border: 0; background: transparent; color: inherit; cursor: pointer; }
+            .r3g-usb-switch-track { position: relative; display: inline-block; width: 48px; height: 28px; flex: 0 0 48px; border-radius: 999px; background: #89919b; transition: background .18s ease; }
+            .r3g-usb-switch-thumb { position: absolute; top: 4px; left: 4px; width: 20px; height: 20px; border-radius: 50%; background: #fff; box-shadow: 0 1px 3px rgba(0,0,0,.25); transition: transform .18s ease; }
+            .r3g-usb-switch[aria-checked="true"] .r3g-usb-switch-track { background: #22a447; }
+            .r3g-usb-switch[aria-checked="true"] .r3g-usb-switch-thumb { transform: translateX(20px); }
+            .r3g-usb-switch-label { min-width: 36px; text-align: left; }
+            @media (max-width: 760px) { .r3g-usb-grid { grid-template-columns: minmax(0, 1fr); } .r3g-usb-card { min-height: 205px; } }
+          </style>
+          <div class="r3g-usb-page">
+            <h2>USB 供电与网络恢复</h2>
+            <% if message then %><div class="alert-message"><%=message%></div><% end %>
+            <div class="r3g-usb-grid">
+              <section class="r3g-usb-card">
+                <h3>USB 供电开关</h3>
+                <p class="r3g-usb-desc">控制小米 R3G USB 口的 VBUS 供电。关闭时，USB 设备可能断电或断开连接。</p>
+                <div class="r3g-usb-row">
+                  <div class="r3g-usb-state"><span class="r3g-usb-state-label">当前状态</span>
+                    <% if state == "enabled" then %><span class="r3g-usb-badge is-on">已开启</span>
+                    <% elseif state == "disabled" then %><span class="r3g-usb-badge is-off">已关闭</span>
+                    <% else %><span class="r3g-usb-badge">接口不可用</span><% end %>
+                  </div>
+                  <div class="r3g-usb-control">
+                    <% if state == "enabled" then %>
+                    <form class="r3g-usb-form" method="post"><input type="hidden" name="token" value="<%=token%>" />
+                      <button class="r3g-usb-switch" role="switch" aria-checked="true" aria-label="关闭 USB 供电" type="submit" name="state" value="disabled" onclick="return confirm('关闭 USB 供电可能使 USB 设备断电或断开，确定继续吗？');"><span class="r3g-usb-switch-track"><span class="r3g-usb-switch-thumb"></span></span><span class="r3g-usb-switch-label">关闭</span></button>
+                    </form>
+                    <% elseif state == "disabled" then %>
+                    <form class="r3g-usb-form" method="post"><input type="hidden" name="token" value="<%=token%>" />
+                      <button class="r3g-usb-switch" role="switch" aria-checked="false" aria-label="开启 USB 供电" type="submit" name="state" value="enabled"><span class="r3g-usb-switch-track"><span class="r3g-usb-switch-thumb"></span></span><span class="r3g-usb-switch-label">开启</span></button>
+                    </form>
+                    <% else %><span class="r3g-usb-state-label">未检测到供电接口</span><% end %>
+                  </div>
+                </div>
+              </section>
+
+              <section class="r3g-usb-card">
+                <h3>USB 网络重连</h3>
+                <p class="r3g-usb-desc">让路由器重新枚举 USB RNDIS 网卡，修复网卡卡住但设备仍有 IP 的情况；不会重启外接设备本身。</p>
+                <div class="r3g-usb-row">
+                  <div class="r3g-usb-state"><span class="r3g-usb-state-label">操作</span><span class="r3g-usb-badge">重连 usb0</span></div>
+                  <div class="r3g-usb-control">
+                    <form class="r3g-usb-form" method="post"><input type="hidden" name="token" value="<%=token%>" />
+                      <button class="r3g-usb-action" type="submit" name="reconnect" value="run" onclick="return confirm('USB 网络会短暂断开并重新枚举，确定重连吗？');">立即重连</button>
+                    </form>
+                  </div>
+                </div>
+              </section>
+
+              <section class="r3g-usb-card">
+                <h3>USB 无 IP 自动恢复</h3>
+                <p class="r3g-usb-desc">每 30 秒检查 USB 网卡 IPv4；连续 5 分钟没有 IPv4 时，关闭 VBUS 15 秒后重新上电。</p>
+                <div class="r3g-usb-row">
+                  <div class="r3g-usb-state"><span class="r3g-usb-state-label">当前状态</span>
+                    <% if watchdog_vbus then %><span class="r3g-usb-badge is-on">已开启 · 开机自启</span>
+                    <% else %><span class="r3g-usb-badge is-off">未开启</span><% end %>
+                  </div>
+                  <div class="r3g-usb-control">
+                    <% if watchdog_vbus then %>
+                    <form class="r3g-usb-form" method="post"><input type="hidden" name="token" value="<%=token%>" />
+                      <button class="r3g-usb-switch" role="switch" aria-checked="true" aria-label="关闭 USB 无 IP 自动恢复" type="submit" name="watchdog_vbus" value="disable" onclick="return confirm('关闭后，USB 无 IPv4 时将不再自动断电恢复。确定关闭吗？');"><span class="r3g-usb-switch-track"><span class="r3g-usb-switch-thumb"></span></span><span class="r3g-usb-switch-label">关闭</span></button>
+                    </form>
+                    <% else %>
+                    <form class="r3g-usb-form" method="post"><input type="hidden" name="token" value="<%=token%>" />
+                      <button class="r3g-usb-switch" role="switch" aria-checked="false" aria-label="开启 USB 无 IP 自动恢复" type="submit" name="watchdog_vbus" value="enable"><span class="r3g-usb-switch-track"><span class="r3g-usb-switch-thumb"></span></span><span class="r3g-usb-switch-label">开启</span></button>
+                    </form>
+                    <% end %>
+                  </div>
+                </div>
+              </section>
+
+              <section class="r3g-usb-card">
+                <h3>USB 公网连通性自动恢复</h3>
+                <p class="r3g-usb-desc">每 30 秒通过 USB 网卡 ping 8.8.8.8；网卡有 IPv4 但连续 5 分钟不通时，重新枚举 RNDIS。</p>
+                <div class="r3g-usb-row">
+                  <div class="r3g-usb-state"><span class="r3g-usb-state-label">当前状态</span>
+                    <% if watchdog_net then %><span class="r3g-usb-badge is-on">已开启 · 开机自启</span>
+                    <% else %><span class="r3g-usb-badge is-off">未开启</span><% end %>
+                  </div>
+                  <div class="r3g-usb-control">
+                    <% if watchdog_net then %>
+                    <form class="r3g-usb-form" method="post"><input type="hidden" name="token" value="<%=token%>" />
+                      <button class="r3g-usb-switch" role="switch" aria-checked="true" aria-label="关闭 USB 公网连通性自动恢复" type="submit" name="watchdog_net" value="disable" onclick="return confirm('关闭后，USB 网卡无公网连通性时将不再自动重连。确定关闭吗？');"><span class="r3g-usb-switch-track"><span class="r3g-usb-switch-thumb"></span></span><span class="r3g-usb-switch-label">关闭</span></button>
+                    </form>
+                    <% else %>
+                    <form class="r3g-usb-form" method="post"><input type="hidden" name="token" value="<%=token%>" />
+                      <button class="r3g-usb-switch" role="switch" aria-checked="false" aria-label="开启 USB 公网连通性自动恢复" type="submit" name="watchdog_net" value="enable"><span class="r3g-usb-switch-track"><span class="r3g-usb-switch-thumb"></span></span><span class="r3g-usb-switch-label">开启</span></button>
+                    </form>
+                    <% end %>
+                  </div>
+                </div>
+              </section>
+            </div>
           </div>
           <%+footer%>
           EOF
