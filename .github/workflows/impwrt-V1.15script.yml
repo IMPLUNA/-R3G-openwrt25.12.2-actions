@@ -2221,6 +2221,26 @@ jobs:
           fi
           echo '===== luci-app-poweroff isolated build passed ====='
 
+          echo '===== Isolated LuCI USB recovery package diagnostic (serial, verbose) ====='
+          echo '===== Verify locally generated USB recovery package ====='
+          test -d package/luci-app-usbpower
+          test -f package/luci-app-usbpower/Makefile
+          grep -qx 'PKG_NAME:=luci-app-usbpower' package/luci-app-usbpower/Makefile
+          grep -qx '$(eval $(call BuildPackage,luci-app-usbpower))' package/luci-app-usbpower/Makefile
+          echo 'Local package path and BuildPackage name match: luci-app-usbpower'
+          set +e
+          set -o pipefail
+          make package/luci-app-usbpower/compile V=s -j1 2>&1 | tee "$RUNNER_TEMP/luci-app-usbpower-build.log"
+          USBPOWER_RC=${PIPESTATUS[0]}
+          set -e
+          if [ "$USBPOWER_RC" -ne 0 ]; then
+            echo "ERROR: isolated luci-app-usbpower build failed (exit ${USBPOWER_RC})."
+            echo '===== luci-app-usbpower failure context (last 200 lines) ====='
+            tail -n 200 "$RUNNER_TEMP/luci-app-usbpower-build.log" || true
+            exit "$USBPOWER_RC"
+          fi
+          echo '===== luci-app-usbpower isolated build passed ====='
+
           echo "===== Buildroot compile (${JOBS} parallel jobs; CONFIG_AUTOREMOVE=y) ====="
           # Preserve the full parallel build log. GNU make only prints its
           # final `world: build failed` summary by default, which hides the
