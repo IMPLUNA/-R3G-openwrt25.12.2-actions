@@ -643,7 +643,9 @@ jobs:
             CATEGORY:=LuCI
             SUBMENU:=3. Applications
             TITLE:=R3G USB VBUS Power Switch
-            DEPENDS:=+luci-base +ip-tiny
+            # mwan3 requires ip-full, which conflicts with ip-tiny in APK.
+            # Reuse the already selected full iproute2 package consistently.
+            DEPENDS:=+luci-base +ip-full
             PKGARCH:=all
           endef
 
@@ -870,6 +872,7 @@ jobs:
           grep -q '^PKG_NAME:=luci-app-usbpower$' package/luci-app-usbpower/Makefile
           grep -q '^$(eval $(call BuildPackage,luci-app-poweroff))$' package/luci-app-poweroff/Makefile
           grep -q '^$(eval $(call BuildPackage,luci-app-usbpower))$' package/luci-app-usbpower/Makefile
+          grep -q '^  DEPENDS:=+luci-base +ip-full$' package/luci-app-usbpower/Makefile
           sh -n package/luci-app-usbpower/root/usr/sbin/usbpower-watchdog
           sh -n package/luci-app-usbpower/root/etc/init.d/usbpower-watchdog
           grep -q 'USB 供电开关' package/luci-app-usbpower/luasrc/view/usbpower.htm
