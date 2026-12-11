@@ -1341,6 +1341,68 @@ jobs:
           chmod 0755 package/base-files/files/etc/uci-defaults/98-r3g-defaults
           sh -n package/base-files/files/etc/uci-defaults/98-r3g-defaults
 
+          # Dynamically use native IPv6 when LAN receives a global prefix.
+          # For IPv6-only uplinks without PD, provide outbound NAT66 over ULA.
+          mkdir -p package/base-files/files/etc/hotplug.d/iface
+          cat > package/base-files/files/etc/hotplug.d/iface/95-r3g-ipv6-fallback <<'IPV6_FALLBACK_EOF'
+          #!/bin/sh
+          # Prefer routed global IPv6 when LAN has a delegated prefix.
+          # Fall back to NAT66 only when an IPv6 default route exists without
+          # a global address on LAN; withdraw the default route when IPv6 is down.
+          case "${ACTION:-}" in
+            ifup|ifdown|ifupdate) ;;
+            *) exit 0 ;;
+          esac
+
+          LOCK=/var/lock/r3g-ipv6-fallback.lock
+          mkdir -p /var/lock
+          mkdir "$LOCK" 2>/dev/null || exit 0
+          trap 'rmdir "$LOCK" 2>/dev/null' EXIT
+          sleep 2
+
+          LAN_GUA="$(ip -6 addr show dev br-lan scope global 2>/dev/null |
+            awk '/inet6/ { sub("/.*", "", $2); if ($2 ~ /^[23]/) print $2 }')"
+
+          if [ -n "$LAN_GUA" ]; then
+            RA_DEFAULT=0
+            MASQ6=0
+          elif ip -6 route show default 2>/dev/null | grep -q .; then
+            RA_DEFAULT=2
+            MASQ6=1
+          else
+            RA_DEFAULT=0
+            MASQ6=0
+          fi
+
+          . /lib/functions.sh
+          WAN_ZONE=
+          find_wan_zone() {
+            local section="$1" zone_name
+            config_get zone_name "$section" name
+            [ "$zone_name" = "wan" ] && WAN_ZONE="$section"
+          }
+          config_load firewall
+          config_foreach find_wan_zone zone
+          [ -n "$WAN_ZONE" ] || exit 0
+
+          CURRENT_RA="$(uci -q get dhcp.lan.ra_default 2>/dev/null)"
+          CURRENT_MASQ6="$(uci -q get "$WAN_ZONE.masq6" 2>/dev/null)"
+          [ -n "$CURRENT_RA" ] || CURRENT_RA=0
+          [ -n "$CURRENT_MASQ6" ] || CURRENT_MASQ6=0
+          [ "$CURRENT_RA" = "$RA_DEFAULT" ] &&
+            [ "$CURRENT_MASQ6" = "$MASQ6" ] && exit 0
+
+          uci -q set "dhcp.lan.ra_default=$RA_DEFAULT"
+          uci -q set "$WAN_ZONE.masq6=$MASQ6"
+          uci -q commit dhcp
+          uci -q commit firewall
+          /etc/init.d/firewall reload >/dev/null 2>&1
+          /etc/init.d/odhcpd restart >/dev/null 2>&1 || true
+          logger -t r3g-ipv6-fallback "RA default=$RA_DEFAULT, WAN masq6=$MASQ6"
+          IPV6_FALLBACK_EOF
+          chmod 0755 package/base-files/files/etc/hotplug.d/iface/95-r3g-ipv6-fallback
+          sh -n package/base-files/files/etc/hotplug.d/iface/95-r3g-ipv6-fallback
+
           # A small DNS-chain switch avoids a manual dnsmasq/UCI edit after
           # AdGuardHome is installed through the TK panel.
           cat > package/base-files/files/usr/sbin/r3g-dns-chain <<'DNS_CHAIN_EOF'
