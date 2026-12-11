@@ -663,14 +663,22 @@ jobs:
           	$(INSTALL_DATA) ./luasrc/view/usbpower.htm $(1)/usr/lib/lua/luci/view/usbpower.htm
           	$(INSTALL_DIR) $(1)/etc/init.d $(1)/usr/sbin
           	$(INSTALL_BIN) ./root/etc/init.d/usbpower-watchdog $(1)/etc/init.d/usbpower-watchdog
-          $(INSTALL_BIN)  ./root/etc/init.d/usbnet-watchdog $(1)/etc/init.d/usbnet-watchdog
+          __TAB__$(INSTALL_BIN) ./root/etc/init.d/usbnet-watchdog $(1)/etc/init.d/usbnet-watchdog
           	$(INSTALL_BIN) ./root/usr/sbin/usbpower-watchdog $(1)/usr/sbin/usbpower-watchdog
-          $(INSTALL_BIN)  ./root/usr/sbin/usbnet-watchdog $(1)/usr/sbin/usbnet-watchdog
-          $(INSTALL_BIN)  ./root/usr/sbin/r3g-usb-recovery $(1)/usr/sbin/r3g-usb-recovery
+          __TAB__$(INSTALL_BIN) ./root/usr/sbin/usbnet-watchdog $(1)/usr/sbin/usbnet-watchdog
+          __TAB__$(INSTALL_BIN) ./root/usr/sbin/r3g-usb-recovery $(1)/usr/sbin/r3g-usb-recovery
           endef
 
           $(eval $(call BuildPackage,luci-app-usbpower))
           EOF
+          python3 - <<'PY_TAB'
+          from pathlib import Path
+          path = Path("package/luci-app-usbpower/Makefile")
+          text = path.read_text()
+          if text.count("__TAB__") != 3:
+              raise SystemExit("Unexpected USB package recipe placeholders; refusing to write a malformed Makefile")
+          path.write_text(text.replace("__TAB__", "\t"))
+          PY_TAB
           cat > package/luci-app-usbpower/luasrc/controller/usbpower.lua <<'EOF'
           module("luci.controller.usbpower", package.seeall)
 
